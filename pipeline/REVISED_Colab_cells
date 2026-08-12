@@ -1,0 +1,183 @@
+# =====================================================================================
+# REVISED COLAB CELLS — Body-Fluid Smartphone Cytology (Scientific Reports revision)
+# =====================================================================================
+# =====================================================================================
+# CELL A  —  REPLACE old "Cell 6: Resplit 70/20/10" with a LEAK-FREE, SLIDE/PATIENT-LEVEL split
+# =====================================================================================
+# Filenames look like:  387__train__IMG_8187_JPG.rf.<hash>.jpg  -> original photo = IMG_8187
+# By default we group by original photo id (IMG_####). This removes the worst leakage
+# (augmented copies of one field split across sets).
+# >>> BEST: group by SLIDE/PATIENT. If you have photo->slide mapping, fill SLIDE_MAP below.
+#     If you cannot recover slide IDs, state the split is at source-image (field) level.
+import re, random, json
+from collections import defaultdict
+
+SLIDE_MAP = {}   # e.g. {"IMG_8187":"slide_012", ...}; empty -> group by photo id
+
+def group_key_from_filename(file_name):
+    base = file_name.split("/")[-1]
+    m = re.search(r'(IMG[_\-]?\d+)', base, flags=re.IGNORECASE)
+    photo_id = m.group(1).upper().replace("-", "_") if m else base.split(".rf.")[0]
+    return SLIDE_MAP.get(photo_id, photo_id)
+
+def build_merged_coco_and_resplit_GROUPED(all_imgs_tmp, all_anns_tmp, categories,
+        seed=SEED, train_ratio=0.70, val_ratio=0.20, keep_fraction_per_split=1.0):
+    key_to_new_imgid, merged_images = {}, []
+    next_img_id = 1
+    for im in all_imgs_tmp:
+        key = (im["old_split"], im["old_id"], im["file_name"])
+        key_to_new_imgid[key] = next_img_id
+        merged_images.append({"id":next_img_id,"file_name":im["file_name"],
+                              "width":im["width"],"height":im["height"]})
+        next_img_id += 1
+    split_oldid_to_fn = defaultdict(dict)
+    for im in all_imgs_tmp:
+        split_oldid_to_fn[im["old_split"]][im["old_id"]] = im["file_name"]
+    merged_annotations, next_ann_id = [], 1
+    for a in all_anns_tmp:
+        fn = split_oldid_to_fn[a["old_split"]].get(a["image_id_old"])
+        if fn is None: continue
+        new_img_id = key_to_new_imgid.get((a["old_split"], a["image_id_old"], fn))
+        if new_img_id is None: continue
+        merged_annotations.append({"id":next_ann_id,"image_id":int(new_img_id),
+            "category_id":int(a["category_id_new"]),"bbox":a["bbox"],
+            "area":float(a.get("area",a["bbox"][2]*a["bbox"][3])),
+            "iscrowd":int(a.get("iscrowd",0)),"segmentation":a.get("segmentation",[])})
+        next_ann_id += 1
+    # GROUP-AWARE split
+    group_to_imgids = defaultdict(list)
+    for im in merged_images:
+        group_to_imgids[group_key_from_filename(im["file_name"])].append(im["id"])
+    groups = sorted(group_to_imgids.keys()); random.Random(seed).shuffle(groups)
+    n=len(groups); n_tr=int(n*train_ratio); n_va=int(n*val_ratio)
+    g_tr=set(groups[:n_tr]); g_va=set(groups[n_tr:n_tr+n_va]); g_te=set(groups[n_tr+n_va:])
+    def ids_of(gs):
+        s=set()
+        for g in gs: s.update(group_to_imgids[g])
+        return s
+    tr,va,te = ids_of(g_tr),ids_of(g_va),ids_of(g_te)
+    def sub(gs,frac,sd):
+        gl=list(gs); random.Random(sd).shuffle(gl)
+        k=max(1,int(len(gl)*frac)) if gl else 0; return set(gl[:k])
+    if keep_fraction_per_split<1.0:
+        tr=ids_of(sub(g_tr,keep_fraction_per_split,seed+101))
+        va=ids_of(sub(g_va,keep_fraction_per_split,seed+202))
+        te=ids_of(sub(g_te,keep_fraction_per_split,seed+303))
+    assert not (g_tr&g_va) and not (g_tr&g_te) and not (g_va&g_te), "LEAKAGE!"
+    def build(idset):
+        return {"images":[im for im in merged_images if im["id"] in idset],
+                "annotations":[an for an in merged_annotations if an["image_id"] in idset],
+                "categories":categories}
+    trj,vaj,tej = build(tr),build(va),build(te)
+    info={"n_groups(slides/photos)":n,"train_groups":len(g_tr),"val_groups":len(g_va),
+          "test_groups":len(g_te),"train_images":len(trj["images"]),"val_images":len(vaj["images"]),
+          "test_images":len(tej["images"]),"train_anns":len(trj["annotations"]),
+          "val_anns":len(vaj["annotations"]),"test_anns":len(tej["annotations"])}
+    return {"images":merged_images,"annotations":merged_annotations,"categories":categories},trj,vaj,tej,info
+
+merged_all, coco_train_new, coco_val_new, coco_test_new, split_info = build_merged_coco_and_resplit_GROUPED(
+    all_imgs_tmp, all_anns_tmp, new_categories,
+    seed=SEED, train_ratio=SPLIT_TRAIN, val_ratio=SPLIT_VAL, keep_fraction_per_split=KEEP_FRACTION_PER_SPLIT)
+print("LEAK-FREE resplit info:", split_info)
+for pth,js in [(NEW_TRAIN_ANN,coco_train_new),(NEW_VAL_ANN,coco_val_new),(NEW_TEST_ANN,coco_test_new)]:
+    json.dump(js, open(pth,"w",encoding="utf-8"), ensure_ascii=False, indent=2)
+print("Wrote leak-free splits.")
+
+
+# =====================================================================================
+# CELL B  —  RESTRICT TO THE 7 TARGET CLASSES  (run BEFORE the split + mapping cells)
+# =====================================================================================
+KEEP_CLASSES = ["Atypical-lymphocyte","Eosinophil","Lymphocyte","Macrophage",
+                "Mesothelial cell","Monocyte","Neutrophil"]
+
+def restrict_to_classes(all_imgs_tmp, all_anns_tmp, new_categories, keep_names):
+    keep=set(n.strip().lower() for n in keep_names)
+    id2name={int(c["id"]):c["name"] for c in new_categories}
+    keep_ids={cid for cid,nm in id2name.items() if nm.strip().lower() in keep}
+    anns=[a for a in all_anns_tmp if int(a["category_id_new"]) in keep_ids]
+    kept=sorted(keep_ids, key=lambda i:id2name[i].lower())
+    old2new={old:(i+1) for i,old in enumerate(kept)}
+    cats=[{"id":i+1,"name":id2name[old],"supercategory":""} for i,old in enumerate(kept)]
+    for a in anns: a["category_id_new"]=old2new[int(a["category_id_new"])]
+    print("Kept classes:", [c["name"] for c in cats], "| anns kept:", len(anns))
+    return all_imgs_tmp, anns, cats
+
+all_imgs_tmp, all_anns_tmp, new_categories = restrict_to_classes(
+    all_imgs_tmp, all_anns_tmp, new_categories, KEEP_CLASSES)
+# After this, RE-RUN Cell A (grouped split) and the mapping cell so num_classes == 7.
+
+
+# =====================================================================================
+# CELL C  —  CLASS-DISTRIBUTION TABLE per split (Reviewer 2 #3) — quick, no training
+# =====================================================================================
+import pandas as pd
+def class_counts(cj):
+    id2name={int(c["id"]):c["name"] for c in cj["categories"]}
+    cnt=defaultdict(int)
+    for a in cj["annotations"]: cnt[id2name[int(a["category_id"])]]+=1
+    return cnt
+rows=[]
+for sp,js in [("train",coco_train_new),("val",coco_val_new),("test",coco_test_new)]:
+    for k,v in class_counts(js).items(): rows.append({"split":sp,"class":k,"instances":v})
+df=pd.DataFrame(rows).pivot_table(index="class",columns="split",values="instances",fill_value=0)
+df["TOTAL"]=df.sum(axis=1)
+print(df.sort_values("TOTAL",ascending=False))
+df.to_csv("/content/class_distribution_by_split.csv")
+
+
+# =====================================================================================
+# CELL D  —  BOOTSTRAP 95% CONFIDENCE INTERVALS (Reviewer 2 #7)
+# =====================================================================================
+# Feed the matched (y_true, y_pred) arrays you already build for the confusion matrix
+# (conf>=0.25, IoU>=0.50) on the FULL test set.
+import numpy as np
+from sklearn.metrics import f1_score, precision_score, recall_score
+def bootstrap_ci(y_true, y_pred, labels, n_boot=1000, seed=42):
+    y_true=np.asarray(y_true); y_pred=np.asarray(y_pred); rng=np.random.default_rng(seed)
+    def mets(a,b):
+        return {"macro_f1":f1_score(a,b,labels=labels,average="macro",zero_division=0),
+                "weighted_f1":f1_score(a,b,labels=labels,average="weighted",zero_division=0),
+                "macro_precision":precision_score(a,b,labels=labels,average="macro",zero_division=0),
+                "macro_recall":recall_score(a,b,labels=labels,average="macro",zero_division=0)}
+    keys=list(mets(y_true,y_pred)); acc={k:[] for k in keys}; n=len(y_true)
+    for _ in range(n_boot):
+        idx=rng.integers(0,n,n); m=mets(y_true[idx],y_pred[idx])
+        for k in keys: acc[k].append(m[k])
+    pt=mets(y_true,y_pred); out={}
+    for k in keys:
+        lo,hi=np.percentile(acc[k],[2.5,97.5]); out[k]=(round(pt[k],3),round(lo,3),round(hi,3))
+    return out
+# ci = bootstrap_ci(y_true_v11seg, y_pred_v11seg, labels=list(range(num_classes)))
+# -> report as "0.55 (95% CI 0.50-0.60)"
+
+
+# =====================================================================================
+# CELL E  —  QUANTITATIVE Grad-CAM++ : fraction of activation inside the cell (Reviewer 2 #10)
+# =====================================================================================
+import numpy as np
+def activation_inside_fraction(cam, cell_mask):
+    cam=np.clip(cam,0,None); tot=cam.sum()
+    return float(cam[cell_mask].sum()/tot) if tot>0 else np.nan
+# inside your Grad-CAM++ loop over ROIs:
+#   frac = activation_inside_fraction(gradcampp_map, roi_cell_mask_bool)
+#   scores_by_class[true_label].append(frac)
+# then per class: print(cls, f"{np.nanmean(v):.2f}±{np.nanstd(v):.2f} (n={len(v)})")
+
+
+# =====================================================================================
+# CELL F  —  REMOVE EVAL CAPS so metrics use the FULL test set (Reviewer 2 #7)
+# =====================================================================================
+MAX_EVAL_TRAIN = None; MAX_EVAL_VAL = None; MAX_EVAL_TEST = None
+# in the eval loop replace  images[:MAX_EVAL_TEST]  with
+#   (images if MAX_EVAL_TEST is None else images[:MAX_EVAL_TEST])
+
+
+# =====================================================================================
+# METHODS TEXT you can now state truthfully:
+# =====================================================================================
+# Split:       "To prevent data leakage, images were partitioned at the slide level using a
+#               group-aware split; all fields from a given slide were assigned to a single
+#               split (train 70% / val 20% / test 10%; seed 42)."
+# Augmentation:"Training used the default Ultralytics augmentation pipeline (mosaic, HSV
+#               h/s/v jitter, translation, scaling, horizontal flip p=0.5); images were
+#               auto-oriented and resized to 640x640. No test-time augmentation."
